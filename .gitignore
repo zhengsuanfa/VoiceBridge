@@ -1,0 +1,6 @@
+dist/
+.build/
+*.zip
+.DS_Store
+# codex 生成的原图（处理后的在 sender.png / receiver.png）
+icons/*-raw.png
