@@ -369,6 +369,79 @@ final class KeyWatcher {
     }
 }
 
+// MARK: - 远端设备（可以有多台，按 UU 窗口标题自动选择）
+
+struct Remote: Codable, Equatable {
+    var id = UUID().uuidString
+    var name: String
+    var host: String
+    var port: Int = defaultPort
+    var token: String
+    /// UU 窗口标题里包含这段文字时，发到这台设备。只有一台设备时可以留空。
+    var keyword: String = ""
+}
+
+enum RemoteStore {
+    static func load() -> [Remote] {
+        let d = UserDefaults.standard
+        if let data = d.data(forKey: "remotes"), let list = try? JSONDecoder().decode([Remote].self, from: data) { return list }
+        // 旧版只保存了一台：迁移成设备列表
+        if let host = d.string(forKey: "host"), !host.isEmpty, let token = d.string(forKey: "token"), !token.isEmpty {
+            let p = d.integer(forKey: "port")
+            let list = [Remote(name: "远端 1", host: host, port: p > 0 ? p : defaultPort, token: token)]
+            save(list)
+            return list
+        }
+        return []
+    }
+
+    static func save(_ list: [Remote]) {
+        UserDefaults.standard.set(try? JSONEncoder().encode(list), forKey: "remotes")
+    }
+
+    /// 按窗口标题选设备：关键词命中的里面取最长（最具体）的；没命中但只有一台时就用它。
+    static func match(title: String, in list: [Remote]) -> Remote? {
+        resolve(title: title, windowRemoteID: nil, in: list)
+    }
+
+    /// 选设备的完整顺序：
+    ///  1. 这个窗口被手动指定过（或上次选过）的设备 —— UU 全屏时窗口没有标题，靠这个区分
+    ///  2. 窗口标题包含某台设备的关键词（取最长的）
+    ///  3. 只有一台设备就用它
+    static func resolve(title: String, windowRemoteID: String?, in list: [Remote]) -> Remote? {
+        if let id = windowRemoteID, let r = list.first(where: { $0.id == id }) { return r }
+        let hits = list.filter { !$0.keyword.isEmpty && !title.isEmpty && title.localizedCaseInsensitiveContains($0.keyword) }
+        if let best = hits.max(by: { $0.keyword.count < $1.keyword.count }) { return best }
+        return list.count == 1 ? list[0] : nil
+    }
+}
+
+/// 某个程序在当前桌面上最前面的普通窗口编号。UU 全屏时每个窗口独占一个桌面，就是你正在看的那个。
+/// 窗口编号在窗口关闭前不会变（重新连接、新开窗口会变）。
+func frontWindowNumber(of app: NSRunningApplication?) -> Int? {
+    guard let pid = app?.processIdentifier,
+          let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+    else { return nil }
+    for w in list where (w[kCGWindowOwnerPID as String] as? pid_t) == pid && (w[kCGWindowLayer as String] as? Int) == 0 {
+        return w[kCGWindowNumber as String] as? Int
+    }
+    return nil
+}
+
+/// 读取某个程序当前窗口的标题（需要辅助功能权限）
+func focusedWindowTitle(of app: NSRunningApplication?) -> String {
+    guard let app else { return "" }
+    let root = AXUIElementCreateApplication(app.processIdentifier)
+    AXUIElementSetMessagingTimeout(root, 0.3)
+    for attr in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
+        if let raw = axValue(root, attr), CFGetTypeID(raw) == AXUIElementGetTypeID() {
+            let title = axString(unsafeBitCast(raw, to: AXUIElement.self), kAXTitleAttribute)
+            if !title.isEmpty { return title }
+        }
+    }
+    return ""
+}
+
 // MARK: - 小提示条（静默模式下显示状态和识别中的文字，像豆包的小条）
 
 final class StatusPill {
@@ -482,9 +555,21 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
     private let keyLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let frontLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
 
-    private var host: String { UserDefaults.standard.string(forKey: "host") ?? defaultHost }
-    private var port: Int { let p = UserDefaults.standard.integer(forKey: "port"); return p > 0 ? p : defaultPort }
-    private var token: String { UserDefaults.standard.string(forKey: "token") ?? "" }
+    private var remotes = RemoteStore.load()
+    /// 本次听写要发往的设备；nil 表示还不知道（多台设备且窗口没匹配上）
+    private var target: Remote?
+    /// 本次听写开始时 UU 窗口的标题
+    private var targetTitle = ""
+    /// 本次听写开始时 UU 窗口的编号（全屏无标题时用它区分窗口）
+    private var targetWindow: Int?
+    /// 窗口编号 → 设备 id。手动指定或选过一次就记住，窗口关掉后自然失效（只存在内存里）。
+    private var windowTargets: [Int: String] = [:]
+    /// 打开菜单时 UU 当前窗口的编号，「当前窗口改发到」用
+    private var menuWindow: Int?
+    private let assignItem = NSMenuItem(title: "当前 UU 窗口改发到", action: nil, keyEquivalent: "")
+    private let devicesItem = NSMenuItem(title: "远端设备", action: nil, keyEquivalent: "")
+    private var chooser: NSPopUpButton!
+    private var targetSuffix: String { remotes.count > 1 ? (target.map { " → \($0.name)" } ?? " → ？") : "" }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMenu()
@@ -503,7 +588,7 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
         if !CGPreflightListenEventAccess() { _ = CGRequestListenEventAccess() }
         startKeyWatcher()
 
-        if token.isEmpty || host.isEmpty { showSettings() }
+        if remotes.isEmpty { editRemote(nil) }
     }
 
     /// 权限刚授予时监听可能还建不起来，每 3 秒重试一次。
@@ -532,6 +617,7 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
         menu.delegate = self
         updateTargetLine()
         menu.addItem(targetLine)
+        menu.addItem(assignItem)
         permissionLine.target = self
         permissionLine.action = #selector(openPrivacySettings)
         menu.addItem(permissionLine)
@@ -540,9 +626,10 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
         menu.addItem(keyLine)
         menu.addItem(frontLine)
         menu.addItem(.separator())
+        menu.addItem(devicesItem)
+        rebuildDevicesMenu()
         for (title, sel) in [("手动打开输入框（⌃⌥V）", #selector(manualOpen)),
-                             ("设置远端…", #selector(showSettings)),
-                             ("测试连接", #selector(testConnection))] {
+                             ("测试全部连接", #selector(testConnection))] {
             let item = NSMenuItem(title: title, action: sel, keyEquivalent: "")
             item.target = self
             menu.addItem(item)
@@ -556,8 +643,65 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
         statusItem.menu = menu
     }
 
+    /// 第一行：当前 UU 窗口会发到哪台设备
     private func updateTargetLine() {
-        targetLine.title = host.isEmpty || token.isEmpty ? "远端：还没设置（点「设置远端…」）" : "远端：\(host):\(port)"
+        if remotes.isEmpty { targetLine.title = "远端：还没添加设备（远端设备 → 添加）"; return }
+        let front = NSWorkspace.shared.frontmostApplication
+        guard frontIsRemote, front?.processIdentifier != getpid() else {
+            targetLine.title = remotes.count == 1 ? "远端：\(remotes[0].name)（\(remotes[0].host)）" : "远端：\(remotes.count) 台设备，按 UU 窗口标题自动选择"
+            return
+        }
+        let title = focusedWindowTitle(of: front)
+        let window = frontWindowNumber(of: front)
+        menuWindow = window
+        let shown = title.isEmpty ? "（无标题" + (window.map { "，窗口 #\($0)" } ?? "") + "）" : "「\(title)」"
+        if let r = RemoteStore.resolve(title: title, windowRemoteID: window.flatMap { windowTargets[$0] }, in: remotes) {
+            targetLine.title = "当前 UU 窗口\(shown) → \(r.name)"
+        } else {
+            targetLine.title = "当前 UU 窗口\(shown) → 还没对应设备（听写后会让你选）"
+        }
+        // 「当前 UU 窗口改发到」：多台设备、且能拿到窗口编号时才显示
+        let sub = NSMenu()
+        for (i, r) in remotes.enumerated() {
+            let item = NSMenuItem(title: r.name, action: #selector(assignWindow(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = i
+            if let w = window, windowTargets[w] == r.id { item.state = .on }
+            sub.addItem(item)
+        }
+        assignItem.submenu = sub
+        assignItem.isHidden = remotes.count < 2 || window == nil
+    }
+
+    /// 手动把当前 UU 窗口指定给某台设备（优先于标题关键词，窗口开着期间一直有效）
+    @objc private func assignWindow(_ sender: NSMenuItem) {
+        guard let w = menuWindow, remotes.indices.contains(sender.tag) else { return }
+        windowTargets[w] = remotes[sender.tag].id
+        pill.setAnchor(NSEvent.mouseLocation)
+        pill.flash("当前窗口 → \(remotes[sender.tag].name)")
+    }
+
+    /// 「远端设备」子菜单：每台设备可编辑 / 测试 / 删除，最后是「添加」
+    private func rebuildDevicesMenu() {
+        let sub = NSMenu()
+        for (i, r) in remotes.enumerated() {
+            let item = NSMenuItem(title: "\(r.name)（\(r.host)）" + (r.keyword.isEmpty ? "" : "· 窗口含「\(r.keyword)」"), action: nil, keyEquivalent: "")
+            let actions = NSMenu()
+            for (title, sel) in [("编辑…", #selector(editRemoteItem(_:))), ("测试连接", #selector(testRemoteItem(_:))), ("删除", #selector(deleteRemoteItem(_:)))] {
+                let a = NSMenuItem(title: title, action: sel, keyEquivalent: "")
+                a.target = self
+                a.tag = i
+                actions.addItem(a)
+            }
+            item.submenu = actions
+            sub.addItem(item)
+        }
+        if !remotes.isEmpty { sub.addItem(.separator()) }
+        let add = NSMenuItem(title: "添加远端设备…", action: #selector(addRemoteItem), keyEquivalent: "")
+        add.target = self
+        sub.addItem(add)
+        devicesItem.title = "远端设备（\(remotes.count) 台）"
+        devicesItem.submenu = sub
     }
 
     private func updatePermissionLine() {
@@ -580,6 +724,7 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
     // 诊断：打开菜单时显示最近一次按键和刚才的前台程序
     func menuWillOpen(_ menu: NSMenu) {
         updatePermissionLine()
+        updateTargetLine()
         keyLine.title = "按键监听：硬件层 \(keys.hidStatus) · 事件层 \(keys.tapStatus)\n\(keys.lastKeyNote)"
         let secure = IsSecureEventInputEnabled() ? " · 安全输入已开启" : ""
         frontLine.title = "上一个前台程序：\(frontName)\(secure)"
@@ -628,12 +773,18 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
     }
 
     private func beginSession(startVoice: Bool) {
-        guard !token.isEmpty, !host.isEmpty else { showSettings(); return }
+        guard !remotes.isEmpty else { editRemote(nil); return }
         session += 1
         let current = session
         stopRequested = false
         let front = NSWorkspace.shared.frontmostApplication
         if front?.processIdentifier != getpid() { remoteApp = front }
+        // 两个 UU 窗口属于同一个程序，只能靠窗口标题区分发往哪台设备
+        targetTitle = frontIsRemote ? focusedWindowTitle(of: front) : ""
+        targetWindow = frontIsRemote ? frontWindowNumber(of: front) : nil
+        target = RemoteStore.resolve(title: targetTitle, windowRemoteID: targetWindow.flatMap { windowTargets[$0] }, in: remotes)
+        chooser.isHidden = true
+        panel.title = "VoiceBridge → \(target?.name ?? "远端")"
         textView.string = ""
         pill.setAnchor(NSEvent.mouseLocation)
         showPanel(hidden: startVoice && quiet)
@@ -644,7 +795,7 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
         }
         phase = .starting
         setHint("正在启动豆包语音…")
-        setPill("🎙 启动豆包…")
+        setPill("🎙 启动豆包…\(targetSuffix)")
         startPillRefresh()
         Doubao.start(isCancelled: { [weak self] in self?.session != current }) { [weak self] error in
             guard let self, self.session == current, self.phase == .starting else { return }
@@ -655,7 +806,7 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
             }
             self.phase = .recording
             self.setHint("正在听写… 再按右 Option（或松开 Fn）结束")
-            self.setPill("🎙 听写中")
+            self.setPill("🎙 听写中\(self.targetSuffix)")
             if self.stopRequested { self.stopRecording() }
         }
     }
@@ -664,7 +815,7 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
         guard phase == .recording else { return }
         phase = .settling
         setHint("正在识别…")
-        setPill("⏳ 识别中")
+        setPill("⏳ 识别中\(targetSuffix)")
         if NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() { postKey(36) } // Return：让豆包结束并上屏
         settle(session: session, since: Date(), lastSnapshot: "", lastChange: Date())
     }
@@ -705,16 +856,17 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
         guard phase == .settling || phase == .failed, !textView.hasMarkedText() else { return }
         let text = textView.string.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        guard let remote = target else { askForTarget(); return }
         let current = session
         phase = .sending
-        setHint("发送中…")
-        setPill("↗︎ 发送中 \(text.count) 字")
+        setHint("发送到 \(remote.name)…")
+        setPill("↗︎ 发送中 \(text.count) 字\(targetSuffix)")
         let wasHidden = panelHidden
-        transmit(text) { [weak self] ok, message in
+        transmit(text, to: remote) { [weak self] ok, message in
             guard let self, self.session == current else { return }
             if ok {
                 self.finishSession()
-                if wasHidden { self.pill.flash("✓ 已发送 \(text.count) 字") }
+                if wasHidden { self.pill.flash("✓ 已发送 \(text.count) 字" + (self.remotes.count > 1 ? " → \(remote.name)" : "")) }
             } else {
                 self.phase = .failed
                 self.setHint("发送失败：\(message)（Return 重试，Esc 放弃）", error: true)
@@ -722,8 +874,41 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
         }
     }
 
+    /// 多台设备、而这个 UU 窗口还没对应设备：展开输入框，让用户选一台，并记住这个窗口。
+    private func askForTarget() {
+        phase = .failed
+        chooser.removeAllItems()
+        chooser.addItem(withTitle: "发送到…")
+        for r in remotes { chooser.addItem(withTitle: r.name) }
+        chooser.isHidden = false
+        if targetTitle.isEmpty {
+            setHint("这个 UU 窗口（全屏、没有标题）还没对应设备：在右边选一台，这个窗口开着期间都会自动发过去", error: true)
+        } else {
+            setHint("UU 窗口「\(targetTitle)」还没对应设备：在右边选一台，以后这个窗口会自动发过去", error: true)
+        }
+    }
+
+    @objc private func chooseTarget(_ sender: NSPopUpButton) {
+        let i = sender.indexOfSelectedItem - 1
+        guard remotes.indices.contains(i) else { return }
+        // 记住这个窗口（全屏无标题时只能靠窗口编号）
+        if let w = targetWindow { windowTargets[w] = remotes[i].id }
+        // 记住：以后标题含这段文字的 UU 窗口都发到这台（关键词已有的话不覆盖）
+        if remotes[i].keyword.isEmpty && !targetTitle.isEmpty {
+            remotes[i].keyword = targetTitle
+            RemoteStore.save(remotes)
+            rebuildDevicesMenu()
+        }
+        target = remotes[i]
+        chooser.isHidden = true
+        panel.title = "VoiceBridge → \(remotes[i].name)"
+        submit()
+    }
+
     private func finishSession() {
         session += 1
+        target = nil
+        chooser.isHidden = true
         settleTimer?.invalidate()
         pillTimer?.invalidate()
         pill.hide()
@@ -771,8 +956,15 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
         hint.frame = NSRect(x: 12, y: 4, width: 596, height: 46)
         hint.autoresizingMask = [.width]
 
+        chooser = NSPopUpButton(frame: NSRect(x: 448, y: 12, width: 160, height: 26), pullsDown: false)
+        chooser.autoresizingMask = [.minXMargin]
+        chooser.target = self
+        chooser.action = #selector(chooseTarget(_:))
+        chooser.isHidden = true
+
         panel.contentView?.addSubview(scroll)
         panel.contentView?.addSubview(hint)
+        panel.contentView?.addSubview(chooser)
     }
 
     private var panelHidden = false
@@ -855,7 +1047,8 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
 
     // MARK: 网络发送：一行配对码 + 文字，读回一行结果
 
-    private func transmit(_ text: String, completion: @escaping (Bool, String) -> Void) {
+    private func transmit(_ text: String, to remote: Remote, completion: @escaping (Bool, String) -> Void) {
+        let host = remote.host, port = remote.port, token = remote.token
         guard let p = NWEndpoint.Port(rawValue: UInt16(clamping: port)) else { completion(false, "端口不对"); return }
         // 不走系统代理（Clash / Surge 等）：代理接不通 Tailscale 地址，会直接把连接关掉。
         let params = NWParameters.tcp
@@ -872,7 +1065,7 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
         conn.stateUpdateHandler = { state in
             switch state {
             case .ready:
-                let payload = Data((self.token + "\n" + text).utf8)
+                let payload = Data((token + "\n" + text).utf8)
                 conn.send(content: payload, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { err in
                     if let err { finish(false, err.localizedDescription) }
                 })
@@ -893,7 +1086,7 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
             case .failed(let e):
                 finish(false, e.localizedDescription)
             case .waiting(let e):
-                finish(false, "连不上 \(self.host):\(self.port)（\(e.localizedDescription)）")
+                finish(false, "连不上 \(host):\(port)（\(e.localizedDescription)）")
             default: break
             }
         }
@@ -902,41 +1095,99 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
 
     // MARK: 设置与测试
 
-    @objc func showSettings() {
+    @objc private func addRemoteItem() { editRemote(nil) }
+    @objc private func editRemoteItem(_ sender: NSMenuItem) { editRemote(sender.tag) }
+
+    @objc private func testRemoteItem(_ sender: NSMenuItem) {
+        guard remotes.indices.contains(sender.tag) else { return }
+        let r = remotes[sender.tag]
+        transmit("", to: r) { [weak self] ok, message in
+            self?.alert(ok ? "\(r.name)：连接正常 ✓" : "\(r.name)：连接失败：\(message)")
+        }
+    }
+
+    @objc private func deleteRemoteItem(_ sender: NSMenuItem) {
+        guard remotes.indices.contains(sender.tag) else { return }
         let a = NSAlert()
-        a.messageText = "设置远端 Mac"
-        a.informativeText = "地址和配对码都在被控 Mac 菜单栏的 VoiceBridge Receiver 图标里（点一下就能复制）。"
-        let hostField = NSTextField(string: host)
-        let portField = NSTextField(string: String(port))
-        let tokenField = NSTextField(string: token)
+        a.messageText = "删除设备「\(remotes[sender.tag].name)」？"
+        a.addButton(withTitle: "删除")
+        a.addButton(withTitle: "取消")
+        NSApp.activate(ignoringOtherApps: true)
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        remotes.remove(at: sender.tag)
+        RemoteStore.save(remotes)
+        rebuildDevicesMenu()
+        updateTargetLine()
+    }
+
+    private var lastUUTitle = ""
+    private weak var keywordTarget: NSTextField?
+
+    /// 添加（index = nil）或编辑一台远端设备
+    func editRemote(_ index: Int?) {
+        let editing = index.flatMap { remotes.indices.contains($0) ? remotes[$0] : nil }
+        // 记下当前 UU 窗口标题，方便一键填进「窗口标题包含」
+        let front = NSWorkspace.shared.frontmostApplication
+        if frontIsRemote { lastUUTitle = focusedWindowTitle(of: front) }
+
+        let a = NSAlert()
+        a.messageText = editing == nil ? "添加远端设备" : "编辑「\(editing!.name)」"
+        a.informativeText = "地址和配对码在被控 Mac 菜单栏的 VoiceBridge Receiver 图标里（点一下就能复制）。\n同时控制多台时，填「窗口标题包含」：UU 窗口标题里含这段文字，就发到这台。"
+        let nameField = NSTextField(string: editing?.name ?? "远端 \(remotes.count + 1)")
+        let hostField = NSTextField(string: editing?.host ?? "")
+        let portField = NSTextField(string: String(editing?.port ?? defaultPort))
+        let tokenField = NSTextField(string: editing?.token ?? "")
+        let keywordField = NSTextField(string: editing?.keyword ?? "")
         hostField.placeholderString = "被控 Mac 的 Tailscale IP，如 100.x.x.x"
         tokenField.placeholderString = "8 位配对码（可 ⌘V 粘贴）"
-        // 剪贴板里正好是一个配对码、且还没填过时，自动填上
-        if token.isEmpty, let code = Self.pairingCode(in: NSPasteboard.general.string(forType: .string)) {
+        keywordField.placeholderString = remotes.isEmpty ? "只有一台设备时可留空" : "例如 UU 窗口标题里的设备名"
+        if tokenField.stringValue.isEmpty, let code = Self.pairingCode(in: NSPasteboard.general.string(forType: .string)) {
             tokenField.stringValue = code
         }
         pasteTarget = tokenField
+        keywordTarget = keywordField
         let pasteButton = NSButton(title: "粘贴", target: self, action: #selector(pasteToken))
         pasteButton.bezelStyle = .rounded
         let tokenRow = labeled("配对码", tokenField, width: 190)
         (tokenRow as? NSStackView)?.addArrangedSubview(pasteButton)
-        let stack = NSStackView(views: [labeled("地址", hostField), labeled("端口", portField), tokenRow])
+        var rows: [NSView] = [labeled("名称", nameField), labeled("地址", hostField), labeled("端口", portField), tokenRow]
+        let keywordRow = labeled("窗口含", keywordField, width: lastUUTitle.isEmpty ? 260 : 150)
+        if !lastUUTitle.isEmpty {
+            let useTitle = NSButton(title: "用当前窗口标题", target: self, action: #selector(fillKeyword))
+            useTitle.bezelStyle = .rounded
+            (keywordRow as? NSStackView)?.addArrangedSubview(useTitle)
+        }
+        rows.append(keywordRow)
+        let stack = NSStackView(views: rows)
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.frame = NSRect(x: 0, y: 0, width: 320, height: 96)
+        stack.frame = NSRect(x: 0, y: 0, width: 330, height: 160)
         a.accessoryView = stack
         a.addButton(withTitle: "保存并测试")
         a.addButton(withTitle: "取消")
         NSApp.activate(ignoringOtherApps: true)
-        a.window.initialFirstResponder = tokenField.stringValue.isEmpty ? tokenField : hostField
+        a.window.initialFirstResponder = hostField.stringValue.isEmpty ? hostField : nameField
         guard a.runModal() == .alertFirstButtonReturn else { return }
-        let d = UserDefaults.standard
-        d.set(hostField.stringValue.trimmingCharacters(in: .whitespaces), forKey: "host")
-        d.set(Int(portField.stringValue) ?? defaultPort, forKey: "port")
-        d.set(tokenField.stringValue.trimmingCharacters(in: .whitespaces).uppercased(), forKey: "token")
+
+        let host = hostField.stringValue.trimmingCharacters(in: .whitespaces)
+        let token = tokenField.stringValue.trimmingCharacters(in: .whitespaces).uppercased()
+        guard !host.isEmpty, !token.isEmpty else { alert("地址和配对码都要填。"); return }
+        var r = editing ?? Remote(name: "", host: "", token: "")
+        r.name = nameField.stringValue.trimmingCharacters(in: .whitespaces).isEmpty ? host : nameField.stringValue.trimmingCharacters(in: .whitespaces)
+        r.host = host
+        r.port = Int(portField.stringValue) ?? defaultPort
+        r.token = token
+        r.keyword = keywordField.stringValue.trimmingCharacters(in: .whitespaces)
+        if let index, remotes.indices.contains(index) { remotes[index] = r } else { remotes.append(r) }
+        RemoteStore.save(remotes)
+        rebuildDevicesMenu()
         updateTargetLine()
-        testConnection()
+        transmit("", to: r) { [weak self] ok, message in
+            self?.alert(ok ? "\(r.name)：连接正常 ✓ 现在在 UU 窗口里按右 Option 或长按 Fn 试试。" : "\(r.name)：连接失败：\(message)")
+        }
     }
+
+    @objc private func fillKeyword() { keywordTarget?.stringValue = lastUUTitle }
 
     private func labeled(_ title: String, _ field: NSTextField, width: CGFloat = 260) -> NSView {
         let label = NSTextField(labelWithString: title)
@@ -983,9 +1234,17 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
         NSApp.mainMenu = main
     }
 
+    /// 依次测试所有设备
     @objc func testConnection() {
-        transmit("") { [weak self] ok, message in
-            self?.alert(ok ? "连接正常 ✓ 现在在 UU 窗口里按右 Option 或长按 Fn 试试。" : "连接失败：\(message)")
+        guard !remotes.isEmpty else { editRemote(nil); return }
+        var results = [String](repeating: "", count: remotes.count)
+        var pending = remotes.count
+        for (i, r) in remotes.enumerated() {
+            transmit("", to: r) { [weak self] ok, message in
+                results[i] = ok ? "✓ \(r.name)：连接正常" : "✗ \(r.name)：\(message)"
+                pending -= 1
+                if pending == 0 { self?.alert(results.joined(separator: "\n")) }
+            }
         }
     }
 
