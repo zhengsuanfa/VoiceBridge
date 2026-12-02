@@ -1,11 +1,11 @@
 // VoiceBridge 发送端：运行在你「本地操作」的 Mac 上。
 //
-// 用法和平时用豆包一样：UU 远程窗口在前台时，
+// 用法和平时用豆包一样：远控软件（UU 远程、RustDesk、ToDesk 等）的窗口在前台时，
 //   · 轻按右 Option        → 开始听写；再轻按一次 → 结束
 //   · 或 长按左 Fn 说话     → 松开结束
-// 结束后文字自动发到远端 Mac 的光标处，焦点自动回到 UU 窗口。不需要按回车。
+// 结束后文字自动发到远端 Mac 的光标处，焦点自动回到远控窗口。不需要按回车。
 //
-// 原理：UU 窗口不是文本框，豆包没法把字写进去。所以在 UU 前台时，本程序接管豆包的快捷键，
+// 原理：远控窗口不是文本框，豆包没法把字写进去。所以在远控窗口前台时，本程序接管豆包的快捷键，
 // 先弹出一个本地小浮条拿到输入焦点，再通过输入法菜单的「语音输入」启动豆包；
 // 豆包把识别结果写进浮条，结束后程序把文字经 Tailscale 发给远端的接收端。
 import AppKit
@@ -17,7 +17,60 @@ import Network
 let defaultHost = ""   // 被控 Mac 的地址（Tailscale IP），首次运行时在设置里填写
 let defaultPort = 7788
 let syntheticMarker: Int64 = 0x5642_5247 // 本程序自己发出的按键带这个标记，监听时跳过
-let remoteBundlePrefixes = ["com.netease.uuremote"]
+// MARK: - 远控软件识别：内置常见软件 + 用户在菜单里一键添加 / 排除（不用改代码）
+
+enum RemoteClients {
+    /// 内置：程序标识（Bundle ID，转小写后）包含这段字样就算远控软件
+    static let builtIn: [(name: String, token: String)] = [
+        ("UU远程", "uuremote"),
+        ("RustDesk", "rustdesk"),
+        ("ToDesk", "todesk"),
+        ("向日葵", "com.oray."),
+        ("TeamViewer", "teamviewer"),
+        ("AnyDesk", "anydesk"),
+        ("Parsec", "parsec"),
+        ("微软远程桌面 / Windows App", "com.microsoft.rdc"),
+        ("屏幕共享", "com.apple.screensharing"),
+        ("VNC Viewer", "vncviewer"),
+        ("Jump Desktop", "jump.mac"),
+        ("Splashtop", "splashtop"),
+        ("Moonlight", "moonlight"),
+        ("NoMachine", "nomachine"), ("CrossDesk", "crossdesk"),
+    ]
+
+    /// 内置名单的显示名（去重）
+    static var builtInNames: [String] {
+        var seen = Set<String>()
+        return builtIn.map(\.name).filter { seen.insert($0).inserted }
+    }
+
+    /// 用户手动加入的程序（Bundle ID）
+    static var custom: [String] {
+        get { UserDefaults.standard.stringArray(forKey: "customRemoteApps") ?? [] }
+        set { UserDefaults.standard.set(newValue, forKey: "customRemoteApps") }
+    }
+
+    /// 用户手动排除的程序（误判时用）
+    static var excluded: [String] {
+        get { UserDefaults.standard.stringArray(forKey: "excludedRemoteApps") ?? [] }
+        set { UserDefaults.standard.set(newValue, forKey: "excludedRemoteApps") }
+    }
+
+    static func builtInName(for bundleID: String) -> String? {
+        let id = bundleID.lowercased()
+        return builtIn.first { id.contains($0.token) }?.name
+    }
+
+    /// 这个程序是不是远控软件：排除名单 > 自定义名单 > 内置名单
+    static func isRemote(bundleID: String, custom: [String], excluded: [String]) -> Bool {
+        guard !bundleID.isEmpty, !bundleID.hasPrefix("local.voicebridge") else { return false }
+        if excluded.contains(bundleID) { return false }
+        if custom.contains(bundleID) { return true }
+        return builtInName(for: bundleID) != nil
+    }
+
+    static func isRemote(_ bundleID: String) -> Bool { isRemote(bundleID: bundleID, custom: custom, excluded: excluded) }
+}
 let doubaoPrefix = "com.bytedance.inputmethod.doubaoime"
 
 // MARK: - 辅助功能（AX）小工具
@@ -200,14 +253,14 @@ enum Doubao {
 // MARK: - 监听豆包快捷键（右 Option 轻按 / 左 Fn 长按）
 //
 // 两层：
-//  1. IOHID（键盘硬件层）负责「识别」按键。UU 远程在前台时可能自己截走键盘事件或打开「安全输入」，
+//  1. IOHID（键盘硬件层）负责「识别」按键。远控软件在前台时可能自己截走键盘事件或打开「安全输入」，
 //     那时普通的事件监听收不到，但硬件层仍然能读到。
-//  2. CGEventTap 负责「吞掉」这两个键（能吞就吞），免得 UU 把它们转发给远端、或豆包在 UU 里自己启动。
+//  2. CGEventTap 负责「吞掉」这两个键（能吞就吞），免得远控软件把它们转发给远端、或豆包在远控窗口里自己启动。
 
 final class KeyWatcher {
     enum Trigger { case optionTap, fnHoldStart, fnHoldEnd }
     var onTrigger: (Trigger) -> Void = { _ in }
-    /// 主线程上调用，判断现在是否该接管（UU 在前台或浮条在用）。
+    /// 主线程上调用，判断现在是否该接管（远控窗口在前台或浮条在用）。
     var isEligible: () -> Bool = { false }
     private(set) var lastKeyNote = "还没检测到右 Option / Fn"
 
@@ -369,7 +422,7 @@ final class KeyWatcher {
     }
 }
 
-// MARK: - 远端设备（可以有多台，按 UU 窗口标题自动选择）
+// MARK: - 远端设备（可以有多台，按远控窗口标题自动选择）
 
 struct Remote: Codable, Equatable {
     var id = UUID().uuidString
@@ -377,7 +430,7 @@ struct Remote: Codable, Equatable {
     var host: String
     var port: Int = defaultPort
     var token: String
-    /// UU 窗口标题里包含这段文字时，发到这台设备。只有一台设备时可以留空。
+    /// 远控窗口标题里包含这段文字时，发到这台设备。只有一台设备时可以留空。
     var keyword: String = ""
 }
 
@@ -405,7 +458,7 @@ enum RemoteStore {
     }
 
     /// 选设备的完整顺序：
-    ///  1. 这个窗口被手动指定过（或上次选过）的设备 —— UU 全屏时窗口没有标题，靠这个区分
+    ///  1. 这个窗口被手动指定过（或上次选过）的设备 —— 远控软件全屏时窗口没有标题，靠这个区分
     ///  2. 窗口标题包含某台设备的关键词（取最长的）
     ///  3. 只有一台设备就用它
     static func resolve(title: String, windowRemoteID: String?, in list: [Remote]) -> Remote? {
@@ -416,7 +469,7 @@ enum RemoteStore {
     }
 }
 
-/// 某个程序在当前桌面上最前面的普通窗口编号。UU 全屏时每个窗口独占一个桌面，就是你正在看的那个。
+/// 某个程序在当前桌面上最前面的普通窗口编号。远控软件全屏时每个窗口独占一个桌面，就是你正在看的那个。
 /// 窗口编号在窗口关闭前不会变（重新连接、新开窗口会变）。
 func frontWindowNumber(of app: NSRunningApplication?) -> Int? {
     guard let pid = app?.processIdentifier,
@@ -558,15 +611,18 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
     private var remotes = RemoteStore.load()
     /// 本次听写要发往的设备；nil 表示还不知道（多台设备且窗口没匹配上）
     private var target: Remote?
-    /// 本次听写开始时 UU 窗口的标题
+    /// 本次听写开始时 远控窗口的标题
     private var targetTitle = ""
-    /// 本次听写开始时 UU 窗口的编号（全屏无标题时用它区分窗口）
+    /// 本次听写开始时 远控窗口的编号（全屏无标题时用它区分窗口）
     private var targetWindow: Int?
     /// 窗口编号 → 设备 id。手动指定或选过一次就记住，窗口关掉后自然失效（只存在内存里）。
     private var windowTargets: [Int: String] = [:]
-    /// 打开菜单时 UU 当前窗口的编号，「当前窗口改发到」用
+    /// 打开菜单时 远控软件当前窗口的编号，「当前窗口改发到」用
     private var menuWindow: Int?
-    private let assignItem = NSMenuItem(title: "当前 UU 窗口改发到", action: nil, keyEquivalent: "")
+    private let assignItem = NSMenuItem(title: "当前远控窗口改发到", action: nil, keyEquivalent: "")
+    private let clientsItem = NSMenuItem(title: "远控软件", action: nil, keyEquivalent: "")
+    /// 打开菜单时的前台程序（菜单栏图标不会抢前台，所以就是你正在用的那个）
+    private var menuFrontApp: NSRunningApplication?
     private let devicesItem = NSMenuItem(title: "远端设备", action: nil, keyEquivalent: "")
     private var chooser: NSPopUpButton!
     private var targetSuffix: String { remotes.count > 1 ? (target.map { " → \($0.name)" } ?? " → ？") : "" }
@@ -603,9 +659,8 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
         let front = NSWorkspace.shared.frontmostApplication
         let id = front?.bundleIdentifier ?? ""
         frontName = "\(front?.localizedName ?? "?")（\(id)）"
-        // 认 UU 远程：Bundle ID 含 uuremote，或程序名以 UU 开头
-        frontIsRemote = id.lowercased().contains("uuremote") || remoteBundlePrefixes.contains { id.hasPrefix($0) }
-            || (front?.localizedName ?? "").hasPrefix("UU")
+        // 认远控软件：内置常见软件 + 菜单里手动加入的（排除名单优先）
+        frontIsRemote = front?.processIdentifier != getpid() && RemoteClients.isRemote(id)
     }
 
     // MARK: 菜单栏
@@ -621,13 +676,15 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
         permissionLine.target = self
         permissionLine.action = #selector(openPrivacySettings)
         menu.addItem(permissionLine)
-        menu.addItem(NSMenuItem(title: "在 UU 窗口里：轻按右 Option，或长按左 Fn", action: nil, keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "在远控窗口里：轻按右 Option，或长按左 Fn", action: nil, keyEquivalent: ""))
         menu.addItem(.separator())
         menu.addItem(keyLine)
         menu.addItem(frontLine)
         menu.addItem(.separator())
         menu.addItem(devicesItem)
         rebuildDevicesMenu()
+        menu.addItem(clientsItem)
+        rebuildClientsMenu()
         for (title, sel) in [("手动打开输入框（⌃⌥V）", #selector(manualOpen)),
                              ("测试全部连接", #selector(testConnection))] {
             let item = NSMenuItem(title: title, action: sel, keyEquivalent: "")
@@ -643,12 +700,12 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
         statusItem.menu = menu
     }
 
-    /// 第一行：当前 UU 窗口会发到哪台设备
+    /// 第一行：当前 远控窗口会发到哪台设备
     private func updateTargetLine() {
         if remotes.isEmpty { targetLine.title = "远端：还没添加设备（远端设备 → 添加）"; return }
         let front = NSWorkspace.shared.frontmostApplication
         guard frontIsRemote, front?.processIdentifier != getpid() else {
-            targetLine.title = remotes.count == 1 ? "远端：\(remotes[0].name)（\(remotes[0].host)）" : "远端：\(remotes.count) 台设备，按 UU 窗口标题自动选择"
+            targetLine.title = remotes.count == 1 ? "远端：\(remotes[0].name)（\(remotes[0].host)）" : "远端：\(remotes.count) 台设备，按远控窗口标题自动选择"
             return
         }
         let title = focusedWindowTitle(of: front)
@@ -656,11 +713,11 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
         menuWindow = window
         let shown = title.isEmpty ? "（无标题" + (window.map { "，窗口 #\($0)" } ?? "") + "）" : "「\(title)」"
         if let r = RemoteStore.resolve(title: title, windowRemoteID: window.flatMap { windowTargets[$0] }, in: remotes) {
-            targetLine.title = "当前 UU 窗口\(shown) → \(r.name)"
+            targetLine.title = "当前 远控窗口\(shown) → \(r.name)"
         } else {
-            targetLine.title = "当前 UU 窗口\(shown) → 还没对应设备（听写后会让你选）"
+            targetLine.title = "当前 远控窗口\(shown) → 还没对应设备（听写后会让你选）"
         }
-        // 「当前 UU 窗口改发到」：多台设备、且能拿到窗口编号时才显示
+        // 「当前 远控窗口改发到」：多台设备、且能拿到窗口编号时才显示
         let sub = NSMenu()
         for (i, r) in remotes.enumerated() {
             let item = NSMenuItem(title: r.name, action: #selector(assignWindow(_:)), keyEquivalent: "")
@@ -673,12 +730,90 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
         assignItem.isHidden = remotes.count < 2 || window == nil
     }
 
-    /// 手动把当前 UU 窗口指定给某台设备（优先于标题关键词，窗口开着期间一直有效）
+    /// 手动把当前 远控窗口指定给某台设备（优先于标题关键词，窗口开着期间一直有效）
     @objc private func assignWindow(_ sender: NSMenuItem) {
         guard let w = menuWindow, remotes.indices.contains(sender.tag) else { return }
         windowTargets[w] = remotes[sender.tag].id
         pill.setAnchor(NSEvent.mouseLocation)
         pill.flash("当前窗口 → \(remotes[sender.tag].name)")
+    }
+
+    /// 「远控软件」子菜单：看支持哪些；把当前前台程序加入 / 排除；移除自定义的
+    private func rebuildClientsMenu() {
+        let sub = NSMenu()
+        let front = NSWorkspace.shared.frontmostApplication
+        menuFrontApp = front?.processIdentifier == getpid() ? nil : front
+        if let app = menuFrontApp, let id = app.bundleIdentifier {
+            let name = app.localizedName ?? id
+            if RemoteClients.isRemote(id) {
+                let tip = NSMenuItem(title: "「\(name)」已识别为远控软件 ✓", action: nil, keyEquivalent: "")
+                sub.addItem(tip)
+                let off = NSMenuItem(title: "不要把「\(name)」当作远控软件", action: #selector(excludeFrontApp), keyEquivalent: "")
+                off.target = self
+                sub.addItem(off)
+            } else {
+                let on = NSMenuItem(title: "把「\(name)」当作远控软件", action: #selector(addFrontApp), keyEquivalent: "")
+                on.target = self
+                sub.addItem(on)
+            }
+            sub.addItem(.separator())
+        }
+        sub.addItem(NSMenuItem(title: "内置支持：", action: nil, keyEquivalent: ""))
+        // 每行放几个名字，免得菜单太宽
+        let names = RemoteClients.builtInNames
+        stride(from: 0, to: names.count, by: 5).forEach { i in
+            sub.addItem(NSMenuItem(title: "  " + names[i..<min(i + 5, names.count)].joined(separator: "、"), action: nil, keyEquivalent: ""))
+        }
+        let custom = RemoteClients.custom, excluded = RemoteClients.excluded
+        if !custom.isEmpty || !excluded.isEmpty { sub.addItem(.separator()) }
+        for id in custom {
+            let item = NSMenuItem(title: "自定义：\(appName(id))（点击移除）", action: #selector(removeCustomApp(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = id
+            sub.addItem(item)
+        }
+        for id in excluded {
+            let item = NSMenuItem(title: "已排除：\(appName(id))（点击恢复）", action: #selector(removeExcludedApp(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = id
+            sub.addItem(item)
+        }
+        clientsItem.submenu = sub
+    }
+
+    private func appName(_ bundleID: String) -> String {
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            return FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+        }
+        return bundleID
+    }
+
+    @objc private func addFrontApp() {
+        guard let id = menuFrontApp?.bundleIdentifier else { return }
+        RemoteClients.excluded.removeAll { $0 == id }
+        if RemoteClients.builtInName(for: id) == nil, !RemoteClients.custom.contains(id) { RemoteClients.custom.append(id) }
+        frontChanged()
+        pill.setAnchor(NSEvent.mouseLocation)
+        pill.flash("已加入：\(menuFrontApp?.localizedName ?? id)，现在可以按右 Option 了")
+    }
+
+    @objc private func excludeFrontApp() {
+        guard let id = menuFrontApp?.bundleIdentifier else { return }
+        RemoteClients.custom.removeAll { $0 == id }
+        if RemoteClients.builtInName(for: id) != nil, !RemoteClients.excluded.contains(id) { RemoteClients.excluded.append(id) }
+        frontChanged()
+    }
+
+    @objc private func removeCustomApp(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        RemoteClients.custom.removeAll { $0 == id }
+        frontChanged()
+    }
+
+    @objc private func removeExcludedApp(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        RemoteClients.excluded.removeAll { $0 == id }
+        frontChanged()
     }
 
     /// 「远端设备」子菜单：每台设备可编辑 / 测试 / 删除，最后是「添加」
@@ -724,7 +859,9 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
     // 诊断：打开菜单时显示最近一次按键和刚才的前台程序
     func menuWillOpen(_ menu: NSMenu) {
         updatePermissionLine()
+        frontChanged()
         updateTargetLine()
+        rebuildClientsMenu()
         keyLine.title = "按键监听：硬件层 \(keys.hidStatus) · 事件层 \(keys.tapStatus)\n\(keys.lastKeyNote)"
         let secure = IsSecureEventInputEnabled() ? " · 安全输入已开启" : ""
         frontLine.title = "上一个前台程序：\(frontName)\(secure)"
@@ -779,7 +916,7 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
         stopRequested = false
         let front = NSWorkspace.shared.frontmostApplication
         if front?.processIdentifier != getpid() { remoteApp = front }
-        // 两个 UU 窗口属于同一个程序，只能靠窗口标题区分发往哪台设备
+        // 同一个远控软件的多个窗口属于同一个程序，只能靠窗口标题区分发往哪台设备
         targetTitle = frontIsRemote ? focusedWindowTitle(of: front) : ""
         targetWindow = frontIsRemote ? frontWindowNumber(of: front) : nil
         target = RemoteStore.resolve(title: targetTitle, windowRemoteID: targetWindow.flatMap { windowTargets[$0] }, in: remotes)
@@ -874,7 +1011,7 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
         }
     }
 
-    /// 多台设备、而这个 UU 窗口还没对应设备：展开输入框，让用户选一台，并记住这个窗口。
+    /// 多台设备、而这个 远控窗口还没对应设备：展开输入框，让用户选一台，并记住这个窗口。
     private func askForTarget() {
         phase = .failed
         chooser.removeAllItems()
@@ -882,9 +1019,9 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
         for r in remotes { chooser.addItem(withTitle: r.name) }
         chooser.isHidden = false
         if targetTitle.isEmpty {
-            setHint("这个 UU 窗口（全屏、没有标题）还没对应设备：在右边选一台，这个窗口开着期间都会自动发过去", error: true)
+            setHint("这个 远控窗口（全屏、没有标题）还没对应设备：在右边选一台，这个窗口开着期间都会自动发过去", error: true)
         } else {
-            setHint("UU 窗口「\(targetTitle)」还没对应设备：在右边选一台，以后这个窗口会自动发过去", error: true)
+            setHint("远控窗口「\(targetTitle)」还没对应设备：在右边选一台，以后这个窗口会自动发过去", error: true)
         }
     }
 
@@ -893,7 +1030,7 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
         guard remotes.indices.contains(i) else { return }
         // 记住这个窗口（全屏无标题时只能靠窗口编号）
         if let w = targetWindow { windowTargets[w] = remotes[i].id }
-        // 记住：以后标题含这段文字的 UU 窗口都发到这台（关键词已有的话不覆盖）
+        // 记住：以后标题含这段文字的 远控窗口都发到这台（关键词已有的话不覆盖）
         if remotes[i].keyword.isEmpty && !targetTitle.isEmpty {
             remotes[i].keyword = targetTitle
             RemoteStore.save(remotes)
@@ -1120,19 +1257,19 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
         updateTargetLine()
     }
 
-    private var lastUUTitle = ""
+    private var lastRemoteTitle = ""
     private weak var keywordTarget: NSTextField?
 
     /// 添加（index = nil）或编辑一台远端设备
     func editRemote(_ index: Int?) {
         let editing = index.flatMap { remotes.indices.contains($0) ? remotes[$0] : nil }
-        // 记下当前 UU 窗口标题，方便一键填进「窗口标题包含」
+        // 记下当前 远控窗口标题，方便一键填进「窗口标题包含」
         let front = NSWorkspace.shared.frontmostApplication
-        if frontIsRemote { lastUUTitle = focusedWindowTitle(of: front) }
+        if frontIsRemote { lastRemoteTitle = focusedWindowTitle(of: front) }
 
         let a = NSAlert()
         a.messageText = editing == nil ? "添加远端设备" : "编辑「\(editing!.name)」"
-        a.informativeText = "地址和配对码在被控 Mac 菜单栏的 VoiceBridge Receiver 图标里（点一下就能复制）。\n同时控制多台时，填「窗口标题包含」：UU 窗口标题里含这段文字，就发到这台。"
+        a.informativeText = "地址和配对码在被控 Mac 菜单栏的 VoiceBridge Receiver 图标里（点一下就能复制）。\n同时控制多台时，填「窗口标题包含」：远控窗口标题里含这段文字，就发到这台。"
         let nameField = NSTextField(string: editing?.name ?? "远端 \(remotes.count + 1)")
         let hostField = NSTextField(string: editing?.host ?? "")
         let portField = NSTextField(string: String(editing?.port ?? defaultPort))
@@ -1140,7 +1277,7 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
         let keywordField = NSTextField(string: editing?.keyword ?? "")
         hostField.placeholderString = "被控 Mac 的 Tailscale IP，如 100.x.x.x"
         tokenField.placeholderString = "8 位配对码（可 ⌘V 粘贴）"
-        keywordField.placeholderString = remotes.isEmpty ? "只有一台设备时可留空" : "例如 UU 窗口标题里的设备名"
+        keywordField.placeholderString = remotes.isEmpty ? "只有一台设备时可留空" : "例如 远控窗口标题里的设备名"
         if tokenField.stringValue.isEmpty, let code = Self.pairingCode(in: NSPasteboard.general.string(forType: .string)) {
             tokenField.stringValue = code
         }
@@ -1151,8 +1288,8 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
         let tokenRow = labeled("配对码", tokenField, width: 190)
         (tokenRow as? NSStackView)?.addArrangedSubview(pasteButton)
         var rows: [NSView] = [labeled("名称", nameField), labeled("地址", hostField), labeled("端口", portField), tokenRow]
-        let keywordRow = labeled("窗口含", keywordField, width: lastUUTitle.isEmpty ? 260 : 150)
-        if !lastUUTitle.isEmpty {
+        let keywordRow = labeled("窗口含", keywordField, width: lastRemoteTitle.isEmpty ? 260 : 150)
+        if !lastRemoteTitle.isEmpty {
             let useTitle = NSButton(title: "用当前窗口标题", target: self, action: #selector(fillKeyword))
             useTitle.bezelStyle = .rounded
             (keywordRow as? NSStackView)?.addArrangedSubview(useTitle)
@@ -1183,11 +1320,11 @@ final class Sender: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSMenuD
         rebuildDevicesMenu()
         updateTargetLine()
         transmit("", to: r) { [weak self] ok, message in
-            self?.alert(ok ? "\(r.name)：连接正常 ✓ 现在在 UU 窗口里按右 Option 或长按 Fn 试试。" : "\(r.name)：连接失败：\(message)")
+            self?.alert(ok ? "\(r.name)：连接正常 ✓ 现在在 远控窗口里按右 Option 或长按 Fn 试试。" : "\(r.name)：连接失败：\(message)")
         }
     }
 
-    @objc private func fillKeyword() { keywordTarget?.stringValue = lastUUTitle }
+    @objc private func fillKeyword() { keywordTarget?.stringValue = lastRemoteTitle }
 
     private func labeled(_ title: String, _ field: NSTextField, width: CGFloat = 260) -> NSView {
         let label = NSTextField(labelWithString: title)
