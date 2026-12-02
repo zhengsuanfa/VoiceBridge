@@ -209,8 +209,14 @@ final class Receiver: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let up = CGEvent(keyboardEventSource: src, virtualKey: vKey, keyDown: false)
         down?.flags = .maskCommand
         up?.flags = .maskCommand
-        down?.post(tap: .cghidEventTap)
-        up?.post(tap: .cghidEventTap)
+        // 直接投递给最前面的应用：ToDesk 等远控软件被控时会拦截 HID 层的合成按键。
+        if let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier {
+            down?.postToPid(pid)
+            up?.postToPid(pid)
+        } else {
+            down?.post(tap: .cghidEventTap)
+            up?.post(tap: .cghidEventTap)
+        }
 
         // 粘贴完成后恢复原来的剪贴板（期间如果剪贴板又被改过就不动）。
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {

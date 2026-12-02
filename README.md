@@ -114,7 +114,7 @@
 
 ```bash
 ./build.sh            # 产物在 dist/：两个 .app 和两个 zip
-VERSION=0.2.0 ./build.sh
+VERSION=0.3.1 ./build.sh
 ```
 
 - `Sources/Sender.swift`：主控端（按键识别、豆包启动、静默提示条、发送）
